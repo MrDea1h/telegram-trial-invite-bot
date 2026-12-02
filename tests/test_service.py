@@ -918,3 +918,42 @@ def test_scheduled_batch_followup_for_historical_expired():
     assert "напомнить про твою персональную скидку" in api.sent(BOB["id"])[-1]
     assert "Отложенная рассылка по колесу завершена: доставлено 2 из 2." in api.sent(ADMIN)[-1]
     assert service.store.get_setting("batch_followup_at") == "0"
+
+
+def test_auto_approve_grants_link_immediately_without_admin_buttons():
+    api, clock = FakeApi(), Clock()
+    cfg = Config(
+        token=f"{BOT_ID}:secret",
+        admin_ids=frozenset({ADMIN}),
+        db_path=":memory:",
+        auto_approve=True,
+    )
+    service = Service(api, Store(":memory:"), cfg, clock)
+    service.handle(group_msg("/bind", ADMIN))
+    api.calls.clear()
+
+    # New user sends /start -> immediately approved and receives invite link.
+    service.handle(private("/start", EVA))
+    row = service.store.get(EVA["id"])
+    assert row["status"] == "approved"
+    assert row["decided_by"] == BOT_ID
+    assert row["invite_link"] is not None
+    assert row["invite_link"] in api.sent(EVA["id"])[-1]
+    # Admin gets an informational message without inline approve/reject buttons.
+    admin_msgs = [c for m, c in api.calls if m == "sendMessage" and c["chat_id"] == ADMIN]
+    assert len(admin_msgs) == 1
+    assert "одобрена автоматически" in admin_msgs[0]["text"]
+    assert "reply_markup" not in admin_msgs[0]
+
+    # Existing pending row from before auto_approve also auto-approves on /start.
+    service.store.request(BOB["id"], BOB.get("username"), BOB["first_name"], int(clock.t))
+    api.calls.clear()
+    service.handle(private("/start", BOB))
+    assert service.store.get(BOB["id"])["status"] == "approved"
+    assert service.store.get(BOB["id"])["invite_link"] in api.sent(BOB["id"])[-1]
+
+    # Expired user is still blocked from getting a second trial.
+    service.store.move(BOB["id"], "approved", status="expired", removed_at=int(clock.t))
+    api.calls.clear()
+    service.handle(private("/start", BOB))
+    assert "уже был использован" in api.sent(BOB["id"])[-1]

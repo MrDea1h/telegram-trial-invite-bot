@@ -302,13 +302,26 @@ class Service:
 
     # --- a person asks for access -------------------------------------------------------
 
+    def _auto_approve(self, user_id: int) -> None:
+        now = self.now()
+        if not self.store.move(
+            user_id, "pending", status="approved", decided_at=now, decided_by=self.cfg.bot_id
+        ):
+            return
+        row = self.store.get(user_id)
+        note = LINK_NOTES[self.send_link(row)]
+        self.tell_admins(f"Заявка одобрена автоматически: {person(row)}{note}")
+
     def on_start(self, sender: dict) -> None:
         user_id = sender["id"]
         row = self.store.get(user_id)
         status = row["status"] if row else None
 
         if status == "pending":
-            self.send(user_id, "Заявка уже у администратора. Как только он решит — напишу.")
+            if self.cfg.auto_approve and self.chat_id is not None:
+                self._auto_approve(user_id)
+            else:
+                self.send(user_id, "Заявка уже у администратора. Как только он решит — напишу.")
         elif status == "approved":
             self.send_link(self.store.get(user_id))
         elif status == "active":
@@ -326,6 +339,9 @@ class Service:
                 or f"id {user_id}"
             )
             self.store.request(user_id, sender.get("username"), name[:128], self.now())
+            if self.cfg.auto_approve:
+                self._auto_approve(user_id)
+                return
             row = self.store.get(user_id)
             self.send(
                 user_id,
