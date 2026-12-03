@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta, timezone
 from html import escape
 
 from bot import wheel
-from bot.config import DAY, Config
+from bot.config import DAY, HOUR, Config
 from bot.store import USED_UP, Store
 from bot.tg import TgError
 
@@ -27,6 +27,8 @@ UNDELIVERED = "Не смог написать человеку: пусть от�
 REMIND_COOLDOWN_SEC = 600  # two admins pressing in a row must not write to everyone twice
 REMIND_ALL = "remind_all"  # callback data of the button under /list
 EXPORT_TXT = "export_txt"  # callback data of the export-to-txt button under /list
+CHECK_SUB = "check_sub"  # callback data prefix for channel subscription re-check button
+SOURCE_RE = re.compile(r"[A-Za-z0-9_-]{1,54}")
 LINK_NOTES = {
     "sent": "",
     "undelivered": "\n" + UNDELIVERED,
@@ -37,6 +39,7 @@ ADMIN_HELP = (
     "<b>Команды</b>\n"
     "/pending — заявки, которые ждут решения\n"
     "/list — кто сейчас в чате и до какого числа\n"
+    "/sources [метка] — статистика и список участников по ссылкам-источникам\n"
     "/export — скачать список участников (активных и всех) в .txt\n"
     "/remind — ещё раз прислать ссылку всем, кого одобрили, но кто так и не вошёл "
     "(та же кнопка есть под /list)\n"
@@ -127,6 +130,18 @@ def person(row) -> str:
     return f"{name}{user}, id <code>{row['tg_user_id']}</code>"
 
 
+def clean_source(raw: str) -> str | None:
+    token = (raw or "").strip().split(maxsplit=1)[0] if (raw or "").strip() else ""
+    if not token:
+        return None
+    return token if SOURCE_RE.fullmatch(token) else None
+
+
+def source_tag(row) -> str:
+    src = row["source"] if "source" in row.keys() else None
+    return f" [источник: <code>{escape(src)}</code>]" if src else ""
+
+
 class Service:
     def __init__(self, api, store: Store, cfg: Config, clock=time.time, rng=None, sleep=time.sleep):
         self.api = api
@@ -137,6 +152,7 @@ class Service:
         self.rng = rng or random.SystemRandom()  # draws the prize
         self.links_after = 0  # no link creation before this moment (rate limit)
         self.extra_tag_warned = False  # warn admins at most once about missing tag rights
+        self.sub_check_warned = False  # warn admins at most once if channel sub check fails
 
     def now(self) -> int:
         return int(self._clock())
@@ -150,6 +166,22 @@ class Service:
     def extra_chat_id(self) -> int | None:
         value = self.store.get_setting("extra_chat_id")
         return int(value) if value else self.cfg.extra_chat_id
+
+    @property
+    def required_channel(self) -> int | str | None:
+        raw = self.cfg.required_channel_id.strip()
+        if not raw:
+            return None
+        return int(raw) if raw.lstrip("-").isdigit() else raw
+
+    @property
+    def required_channel_url(self) -> str:
+        if self.cfg.required_channel_url:
+            return self.cfg.required_channel_url
+        raw = self.cfg.required_channel_id.strip()
+        if raw.startswith("@"):
+            return f"https://t.me/{raw.lstrip('@')}"
+        return ""
 
     # --- sending ------------------------------------------------------------------------
 
@@ -209,7 +241,7 @@ class Service:
             return
         if not is_admin:
             if command == "/start":
-                self.on_start(sender)
+                self.on_start(sender, source=clean_source(rest))
             elif command == SPIN:
                 self.on_spin(sender)
             return
@@ -223,6 +255,7 @@ class Service:
         handlers = {
             "/pending": self.cmd_pending,
             "/list": self.cmd_list,
+            "/sources": self.cmd_sources,
             "/export": self.cmd_export,
             "/remind": self.cmd_remind,
             "/extend": self.cmd_extend,
@@ -302,6 +335,47 @@ class Service:
 
     # --- a person asks for access -------------------------------------------------------
 
+    # --- channel subscription check -----------------------------------------------------
+
+    def check_subscribed(self, user_id: int) -> bool | None:
+        """True if subscribed (or no channel required), False if not, None on API error."""
+        channel = self.required_channel
+        if channel is None:
+            return True
+        try:
+            member = self.api.call("getChatMember", chat_id=channel, user_id=user_id)
+        except TgError as exc:
+            log.warning("getChatMember(%s, %s) failed: %s", channel, user_id, exc)
+            if not self.sub_check_warned:
+                self.sub_check_warned = True
+                self.tell_admins(
+                    f"Не удалось проверить подписку на канал ({escape(str(channel))}): "
+                    f"{escape(exc.description)}\n"
+                    "Проверьте, что бот добавлен администратором в этот канал."
+                )
+            return None
+        self.sub_check_warned = False
+        status = member.get("status")
+        if status in ("member", "administrator", "creator"):
+            return True
+        if status == "restricted":
+            return bool(member.get("is_member"))
+        return False
+
+    def send_sub_prompt(self, user_id: int, source: str | None = None) -> None:
+        rows = []
+        if url := self.required_channel_url:
+            rows.append([{"text": "Подписаться на канал", "url": url}])
+        rows.append(
+            [{"text": "Я подписался — проверить", "callback_data": f"{CHECK_SUB}:{source or ''}"}]
+        )
+        self.send(
+            user_id,
+            "Чтобы получить пробный доступ в чат, подпишитесь на наш канал, "
+            "а затем нажмите кнопку проверки ниже.",
+            reply_markup={"inline_keyboard": rows},
+        )
+
     def _auto_approve(self, user_id: int) -> None:
         now = self.now()
         if not self.store.move(
@@ -310,15 +384,22 @@ class Service:
             return
         row = self.store.get(user_id)
         note = LINK_NOTES[self.send_link(row)]
-        self.tell_admins(f"Заявка одобрена автоматически: {person(row)}{note}")
+        self.tell_admins(f"Заявка одобрена автоматически: {person(row)}{source_tag(row)}{note}")
 
-    def on_start(self, sender: dict) -> None:
+    def on_start(self, sender: dict, source: str | None = None) -> None:
         user_id = sender["id"]
         row = self.store.get(user_id)
         status = row["status"] if row else None
 
         if status == "pending":
             if self.cfg.auto_approve and self.chat_id is not None:
+                sub = self.check_subscribed(user_id)
+                if sub is False:
+                    self.send_sub_prompt(user_id, source or row["source"])
+                    return
+                if sub is None:
+                    self.send(user_id, "Не удалось проверить подписку на канал. Попробуйте позже.")
+                    return
                 self._auto_approve(user_id)
             else:
                 self.send(user_id, "Заявка уже у администратора. Как только он решит — напишу.")
@@ -331,6 +412,13 @@ class Service:
         elif self.chat_id is None:
             self.send(user_id, "Бот ещё настраивается. Попробуйте позже.")
         else:
+            sub = self.check_subscribed(user_id)
+            if sub is False:
+                self.send_sub_prompt(user_id, source)
+                return
+            if sub is None:
+                self.send(user_id, "Не удалось проверить подписку на канал. Попробуйте позже.")
+                return
             name = (
                 " ".join(
                     part for part in (sender.get("first_name"), sender.get("last_name")) if part
@@ -338,7 +426,7 @@ class Service:
                 or sender.get("username")
                 or f"id {user_id}"
             )
-            self.store.request(user_id, sender.get("username"), name[:128], self.now())
+            self.store.request(user_id, sender.get("username"), name[:128], self.now(), source)
             if self.cfg.auto_approve:
                 self._auto_approve(user_id)
                 return
@@ -349,7 +437,7 @@ class Service:
                 f"Доступ — на {days_word(self.cfg.trial_sec // DAY)} с момента входа.",
             )
             self.tell_admins(
-                f"Заявка в чат: {person(row)}",
+                f"Заявка в чат: {person(row)}{source_tag(row)}",
                 reply_markup={
                     "inline_keyboard": [
                         [
@@ -612,8 +700,26 @@ class Service:
     # --- an admin decides ---------------------------------------------------------------
 
     def on_callback(self, query: dict) -> None:
-        admin_id = query["from"]["id"]
+        sender = query["from"]
+        admin_id = sender["id"]
         action, _, raw_id = (query.get("data") or "").partition(":")
+        if action == CHECK_SUB:
+            sub = self.check_subscribed(admin_id)
+            if sub is False:
+                self.answer(query, "Подписка пока не найдена. Подпишитесь и нажмите ещё раз.")
+                return
+            if sub is None:
+                self.answer(query, "Не удалось проверить подписку, попробуйте позже.")
+                return
+            self.answer(query, "Подписка подтверждена!")
+            message = query.get("message") or {}
+            if "message_id" in message:
+                self.safe(
+                    "editMessageReplyMarkup", chat_id=message["chat"]["id"],
+                    message_id=message["message_id"], reply_markup={"inline_keyboard": []},
+                )  # fmt: skip
+            self.on_start(sender, source=clean_source(raw_id))
+            return
         if action == EXPORT_TXT and admin_id in self.cfg.admin_ids:
             self.answer(query, "Готовлю файл")
             self.cmd_export(admin_id, [])
@@ -770,6 +876,23 @@ class Service:
                 )
         for row in self.store.due(now):
             self.remove(row, "expired", now)
+        if self.required_channel is not None:
+            for row in self.store.due_sub_recheck(now, self.cfg.sub_recheck_sec):
+                sub = self.check_subscribed(row["tg_user_id"])
+                if sub is True:
+                    self.store.set_sub_checked(row["tg_user_id"], now)
+                elif sub is False:
+                    if self.remove(row, "unsubscribed", now):
+                        self.send(
+                            row["tg_user_id"],
+                            "Вы отписались от обязательного канала, поэтому пробный доступ "
+                            "в чат закрыт без возможности восстановления.",
+                        )
+                        hours = max(1, self.cfg.sub_recheck_sec // HOUR)
+                        self.tell_admins(
+                            f"Отписался от канала (проверка через {hours} ч), убран из чата: "
+                            f"{person(row)}{source_tag(row)}"
+                        )
         for row in self.store.due_followup(now, self.cfg.followup_delay_sec):
             self.send_expired_followup(row, now)
         batch_at = int(self.store.get_setting("batch_followup_at") or 0)
@@ -946,6 +1069,45 @@ class Service:
             reply_markup={"inline_keyboard": keyboard},
         )
 
+    def cmd_sources(self, admin_id: int, args: list[str]) -> None:
+        """Show conversion stats by deep-link source, or list users for a specific source."""
+        if args:
+            raw = args[0].strip()
+            src = None if raw == "-" else raw
+            rows = self.store.by_source(src)
+            label = "без метки" if src is None else f"<code>{escape(src)}</code>"
+            if not rows:
+                self.send(admin_id, f"По источнику {label} пока никого нет.")
+                return
+            lines = []
+            for row in rows:
+                if row["joined_at"]:
+                    timing = f"вошёл {when(row['joined_at'])}"
+                else:
+                    timing = f"старт {when(row['requested_at'])}"
+                lines.append(f"• {person(row)} — {row['status']} ({timing})")
+            self.send_long(admin_id, f"<b>Источник {label}: {len(rows)}</b>", lines)
+            return
+
+        stats = self.store.source_stats()
+        if not stats:
+            self.send(admin_id, "Пока никто не запускал бота.")
+            return
+        lines = []
+        for row in stats:
+            src = row["source"]
+            label = "<i>без метки</i> (<code>/sources -</code>)" if not src else (
+                f"<code>{escape(src)}</code>"
+            )
+            unsub = f", отписались: {row['unsubscribed']}" if row["unsubscribed"] else ""
+            lines.append(
+                f"• {label} — старт: {row['total']}, вошли: {row['joined']}, "
+                f"активны: {row['active']}{unsub}"
+            )
+        lines.append("\nДетали по ресурсу: <code>/sources метка</code>")
+        lines.append("Ссылка для спонсора: <code>https://t.me/имя_бота?start=метка</code>")
+        self.send_long(admin_id, "<b>Источники переходов</b>", lines)
+
     def cmd_export(self, admin_id: int, args: list[str]) -> None:
         """Send a UTF-8 .txt report of active chat members and everyone who interacted."""
         rows = self.store.all_trials()
@@ -959,8 +1121,12 @@ class Service:
 
         def fmt_row(row, detail: str = "") -> str:
             uname = f"@{row['username']}" if row["username"] else "-"
+            src = f" | src={row['source']}" if row["source"] else ""
             tail = f" | {detail}" if detail else ""
-            return f"{row['tg_user_id']} | {uname} | {row['display_name']} | {row['status']}{tail}"
+            return (
+                f"{row['tg_user_id']} | {uname} | {row['display_name']} | "
+                f"{row['status']}{src}{tail}"
+            )
 
         lines = [
             f"Выгрузка участников бота ({stamp.strftime('%d.%m.%Y %H:%M МСК')})",

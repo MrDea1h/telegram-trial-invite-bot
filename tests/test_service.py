@@ -20,6 +20,7 @@ class FakeApi:
         self.bot_member = {
             "status": "administrator", "can_invite_users": True, "can_restrict_members": True,
         }  # fmt: skip
+        self.channel_members: dict[int, str] = {}
 
     def call(self, method, _timeout=None, **params):
         self.calls.append((method, params))
@@ -29,6 +30,8 @@ class FakeApi:
             self.links += 1
             return {"invite_link": f"https://t.me/+link{self.links}"}
         if method == "getChatMember":
+            if params.get("user_id") != BOT_ID:
+                return {"status": self.channel_members.get(params["user_id"], "left")}
             return self.bot_member
         return True
 
@@ -957,3 +960,119 @@ def test_auto_approve_grants_link_immediately_without_admin_buttons():
     api.calls.clear()
     service.handle(private("/start", BOB))
     assert "уже был использован" in api.sent(BOB["id"])[-1]
+
+
+def test_source_tracking_and_sources_command():
+    api, clock = FakeApi(), Clock()
+    cfg = Config(
+        token=f"{BOT_ID}:secret",
+        admin_ids=frozenset({ADMIN}),
+        db_path=":memory:",
+        auto_approve=True,
+    )
+    service = Service(api, Store(":memory:"), cfg, clock)
+    service.handle(group_msg("/bind", ADMIN))
+    api.calls.clear()
+
+    # Eva arrives via sponsor_alpha and joins; Bob arrives without source.
+    service.handle(private("/start sponsor_alpha", EVA))
+    assert service.store.get(EVA["id"])["source"] == "sponsor_alpha"
+    assert "sponsor_alpha" in api.sent(ADMIN)[-1]
+    service.handle(join_request(EVA))
+
+    service.handle(private("/start", BOB))
+    assert service.store.get(BOB["id"])["source"] is None
+
+    # /sources summary lists both groups.
+    api.calls.clear()
+    service.handle(private("/sources", ADMIN))
+    summary = api.sent(ADMIN)[-1]
+    assert "sponsor_alpha" in summary
+    assert "старт: 1, вошли: 1, активны: 1" in summary
+    assert "без метки" in summary
+
+    # /sources sponsor_alpha lists Eva with join time.
+    api.calls.clear()
+    service.handle(private("/sources sponsor_alpha", ADMIN))
+    detail = api.sent(ADMIN)[-1]
+    assert "Ева Орлова" in detail
+    assert "вошёл" in detail
+
+    # /export includes src=sponsor_alpha.
+    api.calls.clear()
+    service.handle(private("/export", ADMIN))
+    doc = api.last("sendDocument")["files"]["document"][1].decode("utf-8")
+    assert "src=sponsor_alpha" in doc
+
+
+def test_required_channel_check_on_start_and_after_24h():
+    api, clock = FakeApi(), Clock()
+    cfg = Config(
+        token=f"{BOT_ID}:secret",
+        admin_ids=frozenset({ADMIN}),
+        db_path=":memory:",
+        auto_approve=True,
+        required_channel_id="@example_channel",
+        sub_recheck_sec=24 * HOUR,
+    )
+    service = Service(api, Store(":memory:"), cfg, clock)
+    service.handle(group_msg("/bind", ADMIN))
+    api.calls.clear()
+
+    # Eva is NOT subscribed -> gets Subscribe + Check buttons, no DB row created yet.
+    service.handle(private("/start sponsor_yt", EVA))
+    assert service.store.get(EVA["id"]) is None
+    msg = api.last("sendMessage")
+    assert "подпишитесь на наш канал" in msg["text"]
+    kb = msg["reply_markup"]["inline_keyboard"]
+    assert kb[0][0]["url"] == "https://t.me/example_channel"
+    assert kb[1][0]["callback_data"] == "check_sub:sponsor_yt"
+
+    # Clicking Check while still unsubscribed -> rejected, still no row.
+    check_cb = {
+        "callback_query": {
+            "id": "cb_sub",
+            "from": EVA,
+            "data": "check_sub:sponsor_yt",
+            "message": {"chat": {"id": EVA["id"]}, "message_id": 42},
+        }
+    }
+    service.handle(check_cb)
+    assert service.store.get(EVA["id"]) is None
+
+    # Eva subscribes and clicks Check -> approved, link sent, source preserved!
+    api.channel_members[EVA["id"]] = "member"
+    api.calls.clear()
+    service.handle(check_cb)
+    row = service.store.get(EVA["id"])
+    assert row["status"] == "approved"
+    assert row["source"] == "sponsor_yt"
+    assert row["invite_link"] in api.sent(EVA["id"])[-1]
+    service.handle(join_request(EVA))
+
+    # Bob is already subscribed and stays subscribed past 24h.
+    api.channel_members[BOB["id"]] = "member"
+    service.handle(private("/start sponsor_yt", BOB))
+    service.handle(join_request(BOB))
+
+    # Eva unsubscribes after 10 hours; before 24h tick does not ban yet.
+    api.channel_members[EVA["id"]] = "left"
+    api.calls.clear()
+    clock.t += 23 * HOUR
+    service.tick()
+    assert service.store.get(EVA["id"])["status"] == "active"
+
+    # At 24h: Eva is banned permanently ('unsubscribed'), Bob passes check ('active').
+    clock.t += HOUR
+    service.tick()
+    assert service.store.get(EVA["id"])["status"] == "unsubscribed"
+    assert "без возможности восстановления" in api.sent(EVA["id"])[-1]
+    assert any("Отписался от канала" in m for m in api.sent(ADMIN))
+    assert service.store.get(BOB["id"])["status"] == "active"
+    assert service.store.get(BOB["id"])["sub_checked_at"] is not None
+
+    # Eva cannot re-enter via /start even after re-subscribing.
+    api.channel_members[EVA["id"]] = "member"
+    api.calls.clear()
+    service.handle(private("/start sponsor_yt", EVA))
+    assert "уже был использован" in api.sent(EVA["id"])[-1]

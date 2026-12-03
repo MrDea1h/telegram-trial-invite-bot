@@ -21,6 +21,9 @@ class Config:
     expired_text: str = ""  # optional custom farewell message sent when trial expires
     followup_delay_sec: int = 1 * HOUR  # delay after expiration before sending wheel follow-up
     auto_approve: bool = False  # if True, /start approves automatically without admin buttons
+    required_channel_id: str = ""  # optional channel id (-100...) or @username for sub check
+    required_channel_url: str = ""  # optional invite/public URL for the "Subscribe" button
+    sub_recheck_sec: int = 24 * HOUR  # delay after joining before re-checking channel subscription
 
     @property
     def bot_id(self) -> int:
@@ -56,4 +59,7 @@ def from_env() -> Config:
         auto_approve=(
             os.environ.get("AUTO_APPROVE", "").strip().lower() in ("1", "true", "yes", "on")
         ),
+        required_channel_id=os.environ.get("REQUIRED_CHANNEL_ID", "").strip(),
+        required_channel_url=os.environ.get("REQUIRED_CHANNEL_URL", "").strip(),
+        sub_recheck_sec=int(float(os.environ.get("SUB_RECHECK_HOURS", "24")) * HOUR),
     )

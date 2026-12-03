@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS trials (
     extra_invite_link TEXT,
     extra_joined_at INTEGER,
     extra_tagged_at INTEGER,
-    followup_sent_at INTEGER
+    followup_sent_at INTEGER,
+    source          TEXT,
+    sub_checked_at  INTEGER
 );
 CREATE INDEX IF NOT EXISTS ix_trials_status_expires ON trials (status, expires_at);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -40,15 +42,16 @@ CREATE TABLE IF NOT EXISTS spins (
 );
 """
 
-# pending  - asked, waiting for an admin
-# approved - admin said yes, the person has a link but has not joined yet
-# active   - in the chat, the 7 days are running
-# expired  - removed when the time ran out
-# rejected - admin said no
-# left     - left the chat on their own before the end
-# revoked  - removed (or un-approved) by an admin
-# reset    - an admin allowed a new request; behaves like "no row"
-USED_UP = ("expired", "rejected", "left", "revoked")
+# pending      - asked, waiting for an admin
+# approved     - admin said yes, the person has a link but has not joined yet
+# active       - in the chat, the 7 days are running
+# expired      - removed when the time ran out
+# rejected     - admin said no
+# left         - left the chat on their own before the end
+# revoked      - removed (or un-approved) by an admin
+# unsubscribed - removed because the person left the required channel
+# reset        - an admin allowed a new request; behaves like "no row"
+USED_UP = ("expired", "rejected", "left", "revoked", "unsubscribed")
 
 
 class Store:
@@ -74,6 +77,15 @@ class Store:
             # Do not retroactively message historical expired trials on migration.
             self.db.execute(
                 "UPDATE trials SET followup_sent_at = 0 WHERE status = 'expired'"
+            )
+        if "source" not in columns:
+            self.db.execute("ALTER TABLE trials ADD COLUMN source TEXT")
+        self.db.execute("CREATE INDEX IF NOT EXISTS ix_trials_source ON trials (source)")
+        if "sub_checked_at" not in columns:
+            self.db.execute("ALTER TABLE trials ADD COLUMN sub_checked_at INTEGER")
+            # Do not retroactively ban active members who joined before sub check existed.
+            self.db.execute(
+                "UPDATE trials SET sub_checked_at = 0 WHERE status = 'active'"
             )
 
     # --- settings -----------------------------------------------------------------------
@@ -132,20 +144,28 @@ class Store:
             "SELECT * FROM trials WHERE lower(username) = ?", (ref.lstrip("@").lower(),)
         ).fetchone()
 
-    def request(self, user_id: int, username: str | None, name: str, now: int) -> None:
+    def request(
+        self,
+        user_id: int,
+        username: str | None,
+        name: str,
+        now: int,
+        source: str | None = None,
+    ) -> None:
         """New request, or a fresh one over a row an admin has reset."""
         self.db.execute(
-            "INSERT INTO trials (tg_user_id, username, display_name, status, requested_at) "
-            "VALUES (?, ?, ?, 'pending', ?) "
+            "INSERT INTO trials (tg_user_id, username, display_name, status, requested_at, source) "
+            "VALUES (?, ?, ?, 'pending', ?, ?) "
             "ON CONFLICT (tg_user_id) DO UPDATE SET username = excluded.username, "
             "display_name = excluded.display_name, status = 'pending', "
-            "requested_at = excluded.requested_at, decided_at = NULL, decided_by = NULL, "
+            "requested_at = excluded.requested_at, source = excluded.source, "
+            "decided_at = NULL, decided_by = NULL, "
             "invite_link = NULL, link_expires_at = NULL, joined_at = NULL, expires_at = NULL, "
             "reminded_at = NULL, removed_at = NULL, fail_notified = 0, remind = 0, "
             "extra_invite_link = NULL, extra_joined_at = NULL, extra_tagged_at = NULL, "
-            "followup_sent_at = NULL "
+            "followup_sent_at = NULL, sub_checked_at = NULL "
             "WHERE trials.status = 'reset'",
-            (user_id, username, name, now),
+            (user_id, username, name, now, source),
         )
 
     def move(self, user_id: int, expected: str | tuple[str, ...], **fields) -> bool:
@@ -244,3 +264,38 @@ class Store:
         self.db.execute(
             "UPDATE trials SET followup_sent_at = ? WHERE tg_user_id = ?", (value, user_id)
         )
+
+    def due_sub_recheck(self, now: int, delay_sec: int) -> list[sqlite3.Row]:
+        """Active members due for the post-join channel subscription re-check."""
+        cutoff = now - delay_sec
+        return self.db.execute(
+            "SELECT * FROM trials WHERE status = 'active' AND sub_checked_at IS NULL "
+            "AND joined_at IS NOT NULL AND joined_at <= ? ORDER BY joined_at",
+            (cutoff,),
+        ).fetchall()
+
+    def set_sub_checked(self, user_id: int, now: int) -> None:
+        self.db.execute(
+            "UPDATE trials SET sub_checked_at = ? WHERE tg_user_id = ?", (now, user_id)
+        )
+
+    def source_stats(self) -> list[sqlite3.Row]:
+        """Aggregate trial counts grouped by deep-link source."""
+        return self.db.execute(
+            "SELECT COALESCE(source, '') AS source, "
+            "COUNT(*) AS total, "
+            "SUM(CASE WHEN joined_at IS NOT NULL THEN 1 ELSE 0 END) AS joined, "
+            "SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active, "
+            "SUM(CASE WHEN status = 'unsubscribed' THEN 1 ELSE 0 END) AS unsubscribed "
+            "FROM trials GROUP BY COALESCE(source, '') ORDER BY total DESC, source ASC"
+        ).fetchall()
+
+    def by_source(self, source: str | None) -> list[sqlite3.Row]:
+        """All trials for a given deep-link source (None for direct /start without source)."""
+        if not source:
+            return self.db.execute(
+                "SELECT * FROM trials WHERE source IS NULL ORDER BY requested_at DESC"
+            ).fetchall()
+        return self.db.execute(
+            "SELECT * FROM trials WHERE source = ? ORDER BY requested_at DESC", (source,)
+        ).fetchall()
