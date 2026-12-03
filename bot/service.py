@@ -28,7 +28,17 @@ REMIND_COOLDOWN_SEC = 600  # two admins pressing in a row must not write to ever
 REMIND_ALL = "remind_all"  # callback data of the button under /list
 EXPORT_TXT = "export_txt"  # callback data of the export-to-txt button under /list
 CHECK_SUB = "check_sub"  # callback data prefix for channel subscription re-check button
+SRC_NEW = "src_new"  # callback data: start creating a new sponsor link
+SRC_LIST = "src_list"  # callback data: show /sources list
+SRC_INFO = "src_info"  # callback data prefix: show users for a source
+SRC_DEL = "src_del"  # callback data prefix: delete a saved source from catalog
 SOURCE_RE = re.compile(r"[A-Za-z0-9_-]{1,54}")
+_TRANSLIT = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh",
+    "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m", "н": "n", "о": "o",
+    "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f", "х": "h", "ц": "ts",
+    "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
 LINK_NOTES = {
     "sent": "",
     "undelivered": "\n" + UNDELIVERED,
@@ -39,7 +49,8 @@ ADMIN_HELP = (
     "<b>Команды</b>\n"
     "/pending — заявки, которые ждут решения\n"
     "/list — кто сейчас в чате и до какого числа\n"
-    "/sources [метка] — статистика и список участников по ссылкам-источникам\n"
+    "/sources — спонсорские ссылки: создание, статистика и кто откуда пришёл\n"
+    "/newsource — создать новую спонсорскую ссылку\n"
     "/export — скачать список участников (активных и всех) в .txt\n"
     "/remind — ещё раз прислать ссылку всем, кого одобрили, но кто так и не вошёл "
     "(та же кнопка есть под /list)\n"
@@ -137,6 +148,20 @@ def clean_source(raw: str) -> str | None:
     return token if SOURCE_RE.fullmatch(token) else None
 
 
+def slugify_source(text: str) -> str:
+    """Turn any Russian/Latin sponsor title into a valid Telegram deep-link payload."""
+    out = []
+    for ch in text.lower():
+        if ch in _TRANSLIT:
+            out.append(_TRANSLIT[ch])
+        elif ch.isascii() and (ch.isalnum() or ch in ("_", "-")):
+            out.append(ch)
+        else:
+            out.append("_")
+    slug = re.sub(r"_+", "_", "".join(out)).strip("_-")[:40]
+    return slug or "ref"
+
+
 def source_tag(row) -> str:
     src = row["source"] if "source" in row.keys() else None
     return f" [источник: <code>{escape(src)}</code>]" if src else ""
@@ -153,6 +178,8 @@ class Service:
         self.links_after = 0  # no link creation before this moment (rate limit)
         self.extra_tag_warned = False  # warn admins at most once about missing tag rights
         self.sub_check_warned = False  # warn admins at most once if channel sub check fails
+        self.bot_username = ""  # populated on startup from getMe
+        self._awaiting_source: set[int] = set()  # admins currently typing a new sponsor name
 
     def now(self) -> int:
         return int(self._clock())
@@ -224,13 +251,25 @@ class Service:
     def on_message(self, message: dict) -> None:
         sender = message.get("from") or {}
         text = (message.get("text") or "").strip()
-        if sender.get("is_bot") or "id" not in sender or not text.startswith("/"):
+        if sender.get("is_bot") or "id" not in sender or not text:
+            return
+        chat = message["chat"]
+        is_admin = sender["id"] in self.cfg.admin_ids
+
+        if chat["type"] == "private" and is_admin and sender["id"] in self._awaiting_source:
+            self._awaiting_source.discard(sender["id"])
+            if text.lower().split("@", 1)[0] == "/cancel":
+                self.send(sender["id"], "Создание спонсорской ссылки отменено.")
+                return
+            if not text.startswith("/"):
+                self._create_source_from_text(sender["id"], text)
+                return
+
+        if not text.startswith("/"):
             return
         command, rest = (text.split(maxsplit=1) + [""])[:2]  # a newline ends a command too
         command = command.split("@", 1)[0].lower()
         args = rest.split()
-        chat = message["chat"]
-        is_admin = sender["id"] in self.cfg.admin_ids
 
         if chat["type"] != "private":
             if is_admin:
@@ -250,6 +289,9 @@ class Service:
             return
         if command == "/setprizes":
             self.cmd_setprizes(sender["id"], rest)
+            return
+        if command == "/newsource":
+            self.cmd_newsource(sender["id"], rest)
             return
 
         handlers = {
@@ -724,6 +766,29 @@ class Service:
             self.answer(query, "Готовлю файл")
             self.cmd_export(admin_id, [])
             return
+        if action == SRC_NEW and admin_id in self.cfg.admin_ids:
+            self.answer(query, "Введите название")
+            self._prompt_new_source(admin_id)
+            return
+        if action == SRC_LIST and admin_id in self.cfg.admin_ids:
+            self.answer(query, "Обновляю")
+            self.cmd_sources(admin_id, [])
+            return
+        if action == SRC_INFO and admin_id in self.cfg.admin_ids:
+            self.answer(query, "Загружаю")
+            self.cmd_sources(admin_id, [raw_id])
+            return
+        if action == SRC_DEL and admin_id in self.cfg.admin_ids:
+            if self.store.delete_source(raw_id):
+                self.answer(query, "Ссылка удалена из списка")
+                self.send(
+                    admin_id,
+                    f"Ссылка <code>{escape(raw_id)}</code> удалена из списка "
+                    "(история уже пришедших участников сохранена).",
+                )
+            else:
+                self.answer(query, "Уже удалена")
+            return
         if action == REMIND_ALL and admin_id in self.cfg.admin_ids:
             self.answer(query, "Рассылаю")
             # The count on the button is stale after this press: take the button away.
@@ -1069,16 +1134,101 @@ class Service:
             reply_markup={"inline_keyboard": keyboard},
         )
 
+    def _bot_link(self, slug: str) -> str:
+        if not self.bot_username:
+            try:
+                me = self.api.call("getMe")
+                if isinstance(me, dict) and me.get("username"):
+                    self.bot_username = str(me["username"])
+            except TgError:
+                pass
+        uname = self.bot_username or "bot"
+        return f"https://t.me/{uname}?start={slug}"
+
+    def _prompt_new_source(self, admin_id: int) -> None:
+        self._awaiting_source.add(admin_id)
+        self.send(
+            admin_id,
+            "Отправьте название спонсора или площадки (например: "
+            "<code>Канал Ивана — пост 5 дек</code>).\n"
+            "Если нужна своя латинская метка, напишите через «|»: "
+            "<code>ivan_dec | Канал Ивана</code>.\n\n"
+            "Для отмены отправьте /cancel.",
+        )
+
+    def _create_source_from_text(self, admin_id: int, raw: str) -> None:
+        text = raw.strip()
+        if not text:
+            self._prompt_new_source(admin_id)
+            return
+        if "|" in text:
+            raw_slug, title = (part.strip() for part in text.split("|", 1))
+            slug = clean_source(raw_slug)
+            if not slug:
+                self.send(
+                    admin_id,
+                    "Метка до «|» должна содержать только латиницу, цифры, «_» или «-» "
+                    "(до 54 символов). Попробуйте ещё раз.",
+                )
+                return
+            title = title or slug
+        else:
+            title = text[:80]
+            base = slugify_source(title)
+            slug = base
+            suffix = 2
+            while self.store.get_source(slug) is not None:
+                slug = f"{base[:36]}_{suffix}"
+                suffix += 1
+        if not self.store.add_source(slug, title, admin_id, self.now()):
+            self.send(
+                admin_id,
+                f"Ссылка с меткой <code>{escape(slug)}</code> уже существует.\n"
+                f"Готовая ссылка: <code>{escape(self._bot_link(slug))}</code>",
+            )
+            return
+        link = self._bot_link(slug)
+        self.send(
+            admin_id,
+            f"<b>Спонсорская ссылка создана</b>\n"
+            f"Название: {escape(title)}\n"
+            f"Метка: <code>{escape(slug)}</code>\n\n"
+            f"Ссылка (нажмите, чтобы скопировать):\n<code>{escape(link)}</code>",
+            reply_markup={
+                "inline_keyboard": [
+                    [
+                        {"text": "➕ Создать ещё", "callback_data": SRC_NEW},
+                        {"text": "📋 Все ссылки", "callback_data": SRC_LIST},
+                    ]
+                ]
+            },
+        )
+
+    def cmd_newsource(self, admin_id: int, text: str) -> None:
+        if not text.strip():
+            self._prompt_new_source(admin_id)
+            return
+        self._create_source_from_text(admin_id, text)
+
     def cmd_sources(self, admin_id: int, args: list[str]) -> None:
-        """Show conversion stats by deep-link source, or list users for a specific source."""
+        """Show sponsor links & conversion stats, or list users for a specific source."""
         if args:
             raw = args[0].strip()
             src = None if raw == "-" else raw
             rows = self.store.by_source(src)
-            label = "без метки" if src is None else f"<code>{escape(src)}</code>"
-            if not rows:
-                self.send(admin_id, f"По источнику {label} пока никого нет.")
-                return
+            saved = self.store.get_source(src) if src else None
+            if src is None:
+                header = "<b>Переходы без метки</b>"
+            elif saved is not None:
+                header = (
+                    f"<b>{escape(saved['title'])}</b> (<code>{escape(src)}</code>)\n"
+                    f"Ссылка: <code>{escape(self._bot_link(src))}</code>"
+                )
+            else:
+                header = (
+                    f"<b>Источник <code>{escape(src)}</code></b>\n"
+                    f"Ссылка: <code>{escape(self._bot_link(src))}</code>"
+                )
             lines = []
             for row in rows:
                 if row["joined_at"]:
@@ -1086,27 +1236,81 @@ class Service:
                 else:
                     timing = f"старт {when(row['requested_at'])}"
                 lines.append(f"• {person(row)} — {row['status']} ({timing})")
-            self.send_long(admin_id, f"<b>Источник {label}: {len(rows)}</b>", lines)
+            if not lines:
+                lines.append("По этой ссылке пока никто не переходил.")
+            buttons = [[{"text": "📋 Все ссылки", "callback_data": SRC_LIST}]]
+            if saved is not None:
+                buttons.append(
+                    [{"text": "🗑 Удалить ссылку из списка", "callback_data": f"{SRC_DEL}:{src}"}]
+                )
+            self.send_long(
+                admin_id,
+                f"{header}\n<b>Всего: {len(rows)}</b>",
+                lines,
+                reply_markup={"inline_keyboard": buttons},
+            )
             return
 
-        stats = self.store.source_stats()
-        if not stats:
-            self.send(admin_id, "Пока никто не запускал бота.")
-            return
+        saved_list = self.store.list_sources()
+        saved_by_slug = {r["slug"]: r for r in saved_list}
+        stats_by_slug = {r["source"]: r for r in self.store.source_stats()}
+
         lines = []
-        for row in stats:
-            src = row["source"]
-            label = "<i>без метки</i> (<code>/sources -</code>)" if not src else (
-                f"<code>{escape(src)}</code>"
-            )
-            unsub = f", отписались: {row['unsubscribed']}" if row["unsubscribed"] else ""
+        keyboard = [[{"text": "➕ Создать спонсорскую ссылку", "callback_data": SRC_NEW}]]
+
+        for s in saved_list:
+            slug = s["slug"]
+            st = stats_by_slug.pop(slug, None)
+            total = st["total"] if st else 0
+            joined = st["joined"] if st else 0
+            active = st["active"] if st else 0
+            unsub = st["unsubscribed"] if st else 0
+            unsub_part = f", отписались: {unsub}" if unsub else ""
             lines.append(
-                f"• {label} — старт: {row['total']}, вошли: {row['joined']}, "
-                f"активны: {row['active']}{unsub}"
+                f"• <b>{escape(s['title'])}</b> — старт: {total}, вошли: {joined}, "
+                f"активны: {active}{unsub_part}\n"
+                f"  <code>{escape(self._bot_link(slug))}</code>"
             )
-        lines.append("\nДетали по ресурсу: <code>/sources метка</code>")
-        lines.append("Ссылка для спонсора: <code>https://t.me/имя_бота?start=метка</code>")
-        self.send_long(admin_id, "<b>Источники переходов</b>", lines)
+            if len(keyboard) <= 10:
+                short_title = s["title"][:24]
+                keyboard.append(
+                    [
+                        {
+                            "text": f"📊 {short_title} (вошли: {joined})",
+                            "callback_data": f"{SRC_INFO}:{slug}",
+                        }
+                    ]
+                )
+
+        for slug, st in stats_by_slug.items():
+            if slug in saved_by_slug:
+                continue
+            label = "<i>без метки</i>" if not slug else f"<code>{escape(slug)}</code>"
+            unsub_part = f", отписались: {st['unsubscribed']}" if st["unsubscribed"] else ""
+            lines.append(
+                f"• {label} — старт: {st['total']}, вошли: {st['joined']}, "
+                f"активны: {st['active']}{unsub_part}"
+            )
+            if len(keyboard) <= 10:
+                btn_label = "без метки" if not slug else slug[:24]
+                cb_arg = "-" if not slug else slug
+                keyboard.append(
+                    [
+                        {
+                            "text": f"📊 {btn_label} (вошли: {st['joined']})",
+                            "callback_data": f"{SRC_INFO}:{cb_arg}",
+                        }
+                    ]
+                )
+
+        if not lines:
+            lines.append("Спонсорских ссылок пока нет — нажмите кнопку ниже, чтобы создать первую.")
+        self.send_long(
+            admin_id,
+            "<b>Спонсорские ссылки и источники</b>",
+            lines,
+            reply_markup={"inline_keyboard": keyboard},
+        )
 
     def cmd_export(self, admin_id: int, args: list[str]) -> None:
         """Send a UTF-8 .txt report of active chat members and everyone who interacted."""

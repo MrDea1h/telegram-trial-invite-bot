@@ -29,6 +29,8 @@ class FakeApi:
         if method == "createChatInviteLink":
             self.links += 1
             return {"invite_link": f"https://t.me/+link{self.links}"}
+        if method == "getMe":
+            return {"id": BOT_ID, "username": "trial_bot"}
         if method == "getChatMember":
             if params.get("user_id") != BOT_ID:
                 return {"status": self.channel_members.get(params["user_id"], "left")}
@@ -1076,3 +1078,85 @@ def test_required_channel_check_on_start_and_after_24h():
     api.calls.clear()
     service.handle(private("/start sponsor_yt", EVA))
     assert "уже был использован" in api.sent(EVA["id"])[-1]
+
+
+def test_admin_sponsor_link_creation_ui():
+    api, clock = FakeApi(), Clock()
+    cfg = Config(
+        token=f"{BOT_ID}:secret",
+        admin_ids=frozenset({ADMIN}),
+        db_path=":memory:",
+        auto_approve=True,
+    )
+    service = Service(api, Store(":memory:"), cfg, clock)
+    service.handle(group_msg("/bind", ADMIN))
+    api.calls.clear()
+
+    # Admin clicks "Create sponsor link" button -> bot prompts for title.
+    service.handle(
+        {
+            "callback_query": {
+                "id": "cb_new",
+                "from": {"id": ADMIN},
+                "data": "src_new",
+                "message": {"chat": {"id": ADMIN}, "message_id": 1},
+            }
+        }
+    )
+    assert "Отправьте название" in api.sent(ADMIN)[-1]
+
+    # Admin types a Russian title -> bot transliterates slug and returns ready link.
+    service.handle(private("Канал Ивана — пост 3 дек", ADMIN))
+    reply = api.sent(ADMIN)[-1]
+    assert "https://t.me/trial_bot?start=kanal_ivana_post_3_dek" in reply
+    assert service.store.get_source("kanal_ivana_post_3_dek")["title"] == "Канал Ивана — пост 3 дек"
+
+    # Creating via /newsource with explicit slug | title works too.
+    service.handle(private("/newsource promo_yt | YouTube Спонсор", ADMIN))
+    assert "https://t.me/trial_bot?start=promo_yt" in api.sent(ADMIN)[-1]
+
+    # Student joins via the generated sponsor link.
+    service.handle(private("/start kanal_ivana_post_3_dek", EVA))
+    service.handle(join_request(EVA))
+
+    # /sources shows title, copyable link, stats, and detail button.
+    api.calls.clear()
+    service.handle(private("/sources", ADMIN))
+    overview = api.last("sendMessage")
+    assert "Канал Ивана — пост 3 дек" in overview["text"]
+    assert "старт: 1, вошли: 1, активны: 1" in overview["text"]
+    assert "https://t.me/trial_bot?start=kanal_ivana_post_3_dek" in overview["text"]
+    kb_data = [
+        btn.get("callback_data")
+        for row in overview["reply_markup"]["inline_keyboard"]
+        for btn in row
+    ]
+    assert "src_new" in kb_data
+    assert "src_info:kanal_ivana_post_3_dek" in kb_data
+
+    # Clicking detail button shows Eva and delete button; deleting keeps trials history.
+    api.calls.clear()
+    service.handle(
+        {
+            "callback_query": {
+                "id": "cb_info",
+                "from": {"id": ADMIN},
+                "data": "src_info:kanal_ivana_post_3_dek",
+                "message": {"chat": {"id": ADMIN}, "message_id": 2},
+            }
+        }
+    )
+    assert "Ева Орлова" in api.sent(ADMIN)[-1]
+
+    service.handle(
+        {
+            "callback_query": {
+                "id": "cb_del",
+                "from": {"id": ADMIN},
+                "data": "src_del:kanal_ivana_post_3_dek",
+                "message": {"chat": {"id": ADMIN}, "message_id": 3},
+            }
+        }
+    )
+    assert service.store.get_source("kanal_ivana_post_3_dek") is None
+    assert service.store.get(EVA["id"])["source"] == "kanal_ivana_post_3_dek"

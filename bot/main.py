@@ -32,6 +32,7 @@ def main() -> None:
     signal.signal(signal.SIGINT, stop)
 
     me = api.call("getMe")
+    service.bot_username = me.get("username") or ""
     api.call("deleteWebhook")  # polling and a webhook cannot coexist
     log.info("started as @%s, chat bound: %s", me.get("username"), service.chat_id is not None)
 

@@ -40,6 +40,12 @@ CREATE TABLE IF NOT EXISTS spins (
     applied    INTEGER NOT NULL DEFAULT 0,
     spun_at    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS sources (
+    slug       TEXT PRIMARY KEY,
+    title      TEXT NOT NULL,
+    created_by INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
 """
 
 # pending      - asked, waiting for an admin
@@ -299,3 +305,23 @@ class Store:
         return self.db.execute(
             "SELECT * FROM trials WHERE source = ? ORDER BY requested_at DESC", (source,)
         ).fetchall()
+
+    # --- named sponsor sources ----------------------------------------------------------
+
+    def list_sources(self) -> list[sqlite3.Row]:
+        return self.db.execute("SELECT * FROM sources ORDER BY created_at DESC").fetchall()
+
+    def get_source(self, slug: str) -> sqlite3.Row | None:
+        return self.db.execute("SELECT * FROM sources WHERE slug = ?", (slug,)).fetchone()
+
+    def add_source(self, slug: str, title: str, created_by: int, now: int) -> bool:
+        cursor = self.db.execute(
+            "INSERT OR IGNORE INTO sources (slug, title, created_by, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (slug, title, created_by, now),
+        )
+        return cursor.rowcount == 1
+
+    def delete_source(self, slug: str) -> bool:
+        cursor = self.db.execute("DELETE FROM sources WHERE slug = ?", (slug,))
+        return cursor.rowcount == 1
