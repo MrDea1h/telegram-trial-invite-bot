@@ -37,6 +37,14 @@ SRC_LIM = "sl"  # callback data prefix: open limit picker for a sponsor link
 SRC_SETLIM = "slv"  # callback data prefix: set preset limit (slv:<slug>:<num>)
 SRC_LIM_CUSTOM = "slc"  # callback data prefix: ask admin to type a custom numeric limit
 SRC_DEL = "src_del"  # callback data prefix: delete a saved source from catalog
+PANEL = "adm"  # callback data prefix for admin control panel actions
+PANEL_BTN_MAIN = "🎛 Панель"
+PANEL_BTN_SOURCES = "🔗 Ссылки"
+PANEL_BTN_LIST = "👥 В чате"
+ADMIN_REPLY_KB = {
+    "keyboard": [[{"text": PANEL_BTN_MAIN}, {"text": PANEL_BTN_SOURCES}, {"text": PANEL_BTN_LIST}]],
+    "resize_keyboard": True,
+}
 SOURCE_RE = re.compile(r"[A-Za-z0-9_-]{1,54}")
 _TRANSLIT = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e", "ж": "zh",
@@ -186,6 +194,7 @@ class Service:
         self.bot_username = ""  # populated on startup from getMe
         self._awaiting_source: set[int] = set()  # admins currently typing a new sponsor name
         self._awaiting_source_limit: dict[int, str] = {}  # admin_id -> slug awaiting custom limit
+        self._awaiting_user_lookup: set[int] = set()  # admins typing @username/id for user actions
 
     def now(self) -> int:
         return int(self._clock())
@@ -262,6 +271,20 @@ class Service:
         chat = message["chat"]
         is_admin = sender["id"] in self.cfg.admin_ids
 
+        if chat["type"] == "private" and is_admin:
+            if text == PANEL_BTN_MAIN:
+                self._clear_admin_prompts(sender["id"])
+                self.cmd_panel(sender["id"])
+                return
+            if text == PANEL_BTN_SOURCES:
+                self._clear_admin_prompts(sender["id"])
+                self.cmd_sources(sender["id"], [])
+                return
+            if text == PANEL_BTN_LIST:
+                self._clear_admin_prompts(sender["id"])
+                self.cmd_list(sender["id"], [])
+                return
+
         if chat["type"] == "private" and is_admin and sender["id"] in self._awaiting_source:
             self._awaiting_source.discard(sender["id"])
             if text.lower().split("@", 1)[0] == "/cancel":
@@ -278,6 +301,15 @@ class Service:
                 return
             if not text.startswith("/"):
                 self._apply_custom_limit(sender["id"], slug, text)
+                return
+
+        if chat["type"] == "private" and is_admin and sender["id"] in self._awaiting_user_lookup:
+            self._awaiting_user_lookup.discard(sender["id"])
+            if text.lower().split("@", 1)[0] == "/cancel":
+                self.send(sender["id"], "Поиск участника отменён.")
+                return
+            if not text.startswith("/"):
+                self._show_user_card(sender["id"], text.split()[0])
                 return
 
         if not text.startswith("/"):
@@ -307,6 +339,12 @@ class Service:
             return
         if command == "/newsource":
             self.cmd_newsource(sender["id"], rest)
+            return
+        if command in ("/start", "/menu", "/panel"):
+            self.cmd_panel(sender["id"], show_reply_kb=True)
+            return
+        if command == "/help":
+            self.send(sender["id"], ADMIN_HELP)
             return
 
         handlers = {
@@ -794,6 +832,9 @@ class Service:
                 )  # fmt: skip
             self.on_start(sender, source=clean_source(raw_id))
             return
+        if action == PANEL and admin_id in self.cfg.admin_ids:
+            self._on_panel_callback(query, admin_id, raw_id)
+            return
         if action == EXPORT_TXT and admin_id in self.cfg.admin_ids:
             self.answer(query, "Готовлю файл")
             self.cmd_export(admin_id, [])
@@ -1217,6 +1258,166 @@ class Service:
                 pass
         uname = self.bot_username or "bot"
         return f"https://t.me/{uname}?start={slug}"
+
+    def _clear_admin_prompts(self, admin_id: int) -> None:
+        self._awaiting_source.discard(admin_id)
+        self._awaiting_source_limit.pop(admin_id, None)
+        self._awaiting_user_lookup.discard(admin_id)
+
+    def cmd_panel(self, admin_id: int, show_reply_kb: bool = False) -> None:
+        """Render the main admin control panel with live counters and inline buttons."""
+        active_cnt = len(self.store.by_status("active"))
+        waiting_cnt = len(self.store.by_status("approved"))
+        pending_cnt = len(self.store.by_status("pending"))
+        sources_cnt = len(self.store.list_sources())
+        chat_title = self.store.get_setting("chat_title") or (
+            str(self.chat_id) if self.chat_id else "не привязан"
+        )
+        auto_str = "вкл" if self.cfg.auto_approve else "выкл"
+        sub_str = str(self.required_channel) if self.required_channel else "выкл"
+
+        if show_reply_kb:
+            self.send(
+                admin_id,
+                "Быстрые кнопки панели закреплены внизу.",
+                reply_markup=ADMIN_REPLY_KB,
+            )
+
+        text = (
+            "<b>🎛 Панель управления</b>\n\n"
+            f"Чат: <b>{escape(chat_title)}</b>\n"
+            f"В чате сейчас: <b>{active_cnt}</b> | Одобрены, не вошли: <b>{waiting_cnt}</b>\n"
+            f"Ждут решения: <b>{pending_cnt}</b> | Спонсорских ссылок: <b>{sources_cnt}</b>\n"
+            f"Автоодобрение: <code>{auto_str}</code> | Канал: <code>{escape(sub_str)}</code>"
+        )
+        keyboard = [
+            [
+                {"text": f"👥 В чате ({active_cnt})", "callback_data": f"{PANEL}:list"},
+                {"text": f"⏳ Заявки ({pending_cnt})", "callback_data": f"{PANEL}:pending"},
+            ],
+            [
+                {"text": f"🔗 Ссылки ({sources_cnt})", "callback_data": SRC_LIST},
+                {"text": "➕ Новая ссылка", "callback_data": SRC_NEW},
+            ],
+            [
+                {"text": "👤 Участник", "callback_data": f"{PANEL}:user"},
+                {"text": "🎟 Разовая ссылка", "callback_data": f"{PANEL}:link"},
+            ],
+            [
+                {"text": "🎡 Колесо призов", "callback_data": f"{PANEL}:prizes"},
+                {"text": "📥 Выгрузка .txt", "callback_data": EXPORT_TXT},
+            ],
+            [
+                {"text": f"📢 Напомнить ({waiting_cnt})", "callback_data": f"{PANEL}:remind"},
+                {"text": "❓ Команды", "callback_data": f"{PANEL}:help"},
+            ],
+        ]
+        self.send(admin_id, text, reply_markup={"inline_keyboard": keyboard})
+
+    def _show_user_card(self, admin_id: int, ref: str) -> None:
+        row = self.store.find(ref)
+        if row is None:
+            self.send(
+                admin_id,
+                f"Участник <code>{escape(ref)}</code> не найден.",
+                reply_markup={
+                    "inline_keyboard": [
+                        [
+                            {"text": "🔍 Искать другого", "callback_data": f"{PANEL}:user"},
+                            {"text": "🏠 Панель", "callback_data": f"{PANEL}:home"},
+                        ]
+                    ]
+                },
+            )
+            return
+        uid = row["tg_user_id"]
+        lines = [
+            "<b>👤 Карточка участника</b>",
+            person(row) + source_tag(row),
+            f"Статус: <code>{row['status']}</code>",
+        ]
+        if row["joined_at"]:
+            lines.append(f"Вошёл: {when(row['joined_at'])}")
+        if row["expires_at"]:
+            lines.append(f"Доступ до: {when(row['expires_at'])}")
+        if spin := self.store.get_spin(uid):
+            prize_str = "без приза" if spin["days"] < 0 else escape(spin["prize"])
+            lines.append(f"Колесо: {prize_str}")
+
+        buttons = []
+        if row["status"] == "active":
+            buttons.append(
+                [
+                    {"text": "➕ +7 дней", "callback_data": f"{PANEL}:ext:{uid}:7"},
+                    {"text": "➕ +30 дней", "callback_data": f"{PANEL}:ext:{uid}:30"},
+                ]
+            )
+            buttons.append(
+                [{"text": "🚫 Убрать из чата", "callback_data": f"{PANEL}:rev:{uid}"}]
+            )
+        elif row["status"] in ("pending", "approved"):
+            buttons.append(
+                [{"text": "🚫 Отменить доступ", "callback_data": f"{PANEL}:rev:{uid}"}]
+            )
+        elif row["status"] in USED_UP:
+            buttons.append(
+                [{"text": "♻️ Разрешить заново", "callback_data": f"{PANEL}:rst:{uid}"}]
+            )
+        buttons.append(
+            [
+                {"text": "🔍 Другой участник", "callback_data": f"{PANEL}:user"},
+                {"text": "🏠 Панель", "callback_data": f"{PANEL}:home"},
+            ]
+        )
+        self.send(admin_id, "\n".join(lines), reply_markup={"inline_keyboard": buttons})
+
+    def _on_panel_callback(self, query: dict, admin_id: int, payload: str) -> None:
+        parts = payload.split(":")
+        sub = parts[0]
+        if sub == "home":
+            self.answer(query, "Панель")
+            self.cmd_panel(admin_id)
+        elif sub == "list":
+            self.answer(query, "Список")
+            self.cmd_list(admin_id, [])
+        elif sub == "pending":
+            self.answer(query, "Заявки")
+            self.cmd_pending(admin_id, [])
+        elif sub == "link":
+            self.answer(query, "Создаю ссылку")
+            self.cmd_link(admin_id, [])
+        elif sub == "prizes":
+            self.answer(query, "Призы")
+            self.cmd_prizes(admin_id, [])
+        elif sub == "remind":
+            self.answer(query, "Напоминание")
+            self.cmd_remind(admin_id, [])
+        elif sub == "help":
+            self.answer(query, "Справка")
+            self.send(admin_id, ADMIN_HELP)
+        elif sub == "user":
+            self._clear_admin_prompts(admin_id)
+            self._awaiting_user_lookup.add(admin_id)
+            self.answer(query, "Введите @username или id")
+            self.send(
+                admin_id,
+                "Отправьте <code>@username</code> или числовой <code>id</code> участника.\n"
+                "Для отмены — /cancel.",
+            )
+        elif sub == "ext" and len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            self.answer(query, f"+{parts[2]} дн.")
+            self.cmd_extend(admin_id, [parts[1], parts[2]])
+            self._show_user_card(admin_id, parts[1])
+        elif sub == "rev" and len(parts) == 2 and parts[1].isdigit():
+            self.answer(query, "Отменяю доступ")
+            self.cmd_revoke(admin_id, [parts[1]])
+            self._show_user_card(admin_id, parts[1])
+        elif sub == "rst" and len(parts) == 2 and parts[1].isdigit():
+            self.answer(query, "Сброшено")
+            self.cmd_reset(admin_id, [parts[1]])
+            self._show_user_card(admin_id, parts[1])
+        else:
+            self.answer(query, "Недоступно")
 
     def _show_limit_picker(self, admin_id: int, slug: str) -> None:
         saved = self.store.get_source(slug)

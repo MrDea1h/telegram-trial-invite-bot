@@ -1264,3 +1264,87 @@ def test_sponsor_link_limit_and_revoke():
     service.handle(private("75", ADMIN))
     assert service.store.get_source("default_ref")["max_uses"] == 75
     assert "1 / 75" in api.sent(ADMIN)[-1]
+
+
+def test_admin_control_panel_and_user_actions():
+    api, clock = FakeApi(), Clock()
+    cfg = Config(
+        token=f"{BOT_ID}:secret",
+        admin_ids=frozenset({ADMIN}),
+        db_path=":memory:",
+        auto_approve=True,
+    )
+    service = Service(api, Store(":memory:"), cfg, clock)
+    service.handle(group_msg("/bind", ADMIN))
+    service.handle(private("/start", EVA))
+    service.handle(join_request(EVA))
+    api.calls.clear()
+
+    # Admin sends /start -> gets reply keyboard + inline control panel with live counters.
+    service.handle(private("/start", ADMIN))
+    panel_msg = api.last("sendMessage")
+    assert "Панель управления" in panel_msg["text"]
+    assert "В чате сейчас: <b>1</b>" in panel_msg["text"]
+    cb_vals = [b["callback_data"] for r in panel_msg["reply_markup"]["inline_keyboard"] for b in r]
+    assert "adm:list" in cb_vals
+    assert "adm:user" in cb_vals
+    assert "src_list" in cb_vals
+
+    # Reply keyboard button "🔗 Ссылки" opens sources screen without slash command.
+    api.calls.clear()
+    service.handle(private("🔗 Ссылки", ADMIN))
+    assert "Спонсорские ссылки" in api.sent(ADMIN)[-1]
+
+    # Interactive user card: lookup @eva -> extend +7d -> revoke -> reset.
+    service.handle(
+        {
+            "callback_query": {
+                "id": "cb_u",
+                "from": {"id": ADMIN},
+                "data": "adm:user",
+                "message": {"chat": {"id": ADMIN}, "message_id": 20},
+            }
+        }
+    )
+    service.handle(private("@eva", ADMIN))
+    card = api.last("sendMessage")
+    assert "Карточка участника" in card["text"]
+    assert "Ева Орлова" in card["text"]
+    uid = EVA["id"]
+    old_exp = service.store.get(uid)["expires_at"]
+
+    service.handle(
+        {
+            "callback_query": {
+                "id": "cb_ext",
+                "from": {"id": ADMIN},
+                "data": f"adm:ext:{uid}:7",
+                "message": {"chat": {"id": ADMIN}, "message_id": 21},
+            }
+        }
+    )
+    assert service.store.get(uid)["expires_at"] == old_exp + 7 * DAY
+
+    service.handle(
+        {
+            "callback_query": {
+                "id": "cb_rev",
+                "from": {"id": ADMIN},
+                "data": f"adm:rev:{uid}",
+                "message": {"chat": {"id": ADMIN}, "message_id": 22},
+            }
+        }
+    )
+    assert service.store.get(uid)["status"] == "revoked"
+
+    service.handle(
+        {
+            "callback_query": {
+                "id": "cb_rst",
+                "from": {"id": ADMIN},
+                "data": f"adm:rst:{uid}",
+                "message": {"chat": {"id": ADMIN}, "message_id": 23},
+            }
+        }
+    )
+    assert service.store.get(uid)["status"] == "reset"
