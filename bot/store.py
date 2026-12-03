@@ -351,6 +351,12 @@ class Store:
         )
         return cursor.rowcount == 1
 
+    def set_source_limit(self, slug: str, max_uses: int) -> bool:
+        cursor = self.db.execute(
+            "UPDATE sources SET max_uses = ? WHERE slug = ?", (max_uses, slug)
+        )
+        return cursor.rowcount == 1
+
     def delete_source(self, slug: str) -> bool:
         cursor = self.db.execute("DELETE FROM sources WHERE slug = ?", (slug,))
         return cursor.rowcount == 1

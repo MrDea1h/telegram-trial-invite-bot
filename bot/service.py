@@ -33,6 +33,9 @@ SRC_LIST = "src_list"  # callback data: show /sources list
 SRC_INFO = "src_info"  # callback data prefix: show users for a source
 SRC_REVOKE = "src_revoke"  # callback data prefix: revoke a sponsor link (blocks new joins)
 SRC_RESTORE = "src_restore"  # callback data prefix: re-enable a revoked sponsor link
+SRC_LIM = "sl"  # callback data prefix: open limit picker for a sponsor link
+SRC_SETLIM = "slv"  # callback data prefix: set preset limit (slv:<slug>:<num>)
+SRC_LIM_CUSTOM = "slc"  # callback data prefix: ask admin to type a custom numeric limit
 SRC_DEL = "src_del"  # callback data prefix: delete a saved source from catalog
 SOURCE_RE = re.compile(r"[A-Za-z0-9_-]{1,54}")
 _TRANSLIT = {
@@ -182,6 +185,7 @@ class Service:
         self.sub_check_warned = False  # warn admins at most once if channel sub check fails
         self.bot_username = ""  # populated on startup from getMe
         self._awaiting_source: set[int] = set()  # admins currently typing a new sponsor name
+        self._awaiting_source_limit: dict[int, str] = {}  # admin_id -> slug awaiting custom limit
 
     def now(self) -> int:
         return int(self._clock())
@@ -265,6 +269,15 @@ class Service:
                 return
             if not text.startswith("/"):
                 self._create_source_from_text(sender["id"], text)
+                return
+
+        if chat["type"] == "private" and is_admin and sender["id"] in self._awaiting_source_limit:
+            slug = self._awaiting_source_limit.pop(sender["id"])
+            if text.lower().split("@", 1)[0] == "/cancel":
+                self.send(sender["id"], "Изменение лимита отменено.")
+                return
+            if not text.startswith("/"):
+                self._apply_custom_limit(sender["id"], slug, text)
                 return
 
         if not text.startswith("/"):
@@ -811,6 +824,33 @@ class Service:
             else:
                 self.answer(query, "Ссылка уже активна")
             return
+        if action == SRC_LIM and admin_id in self.cfg.admin_ids:
+            self.answer(query, "Выберите лимит")
+            self._show_limit_picker(admin_id, raw_id)
+            return
+        if action == SRC_SETLIM and admin_id in self.cfg.admin_ids:
+            slug, _, raw_num = raw_id.rpartition(":")
+            if slug and raw_num.isdigit() and self.store.set_source_limit(slug, int(raw_num)):
+                lim = int(raw_num)
+                self.answer(query, f"Лимит: {lim}" if lim > 0 else "Лимит снят")
+                self.cmd_sources(admin_id, [slug])
+            else:
+                self.answer(query, "Не удалось обновить лимит")
+            return
+        if action == SRC_LIM_CUSTOM and admin_id in self.cfg.admin_ids:
+            if self.store.get_source(raw_id) is None:
+                self.answer(query, "Ссылка не найдена")
+                return
+            self._awaiting_source.discard(admin_id)
+            self._awaiting_source_limit[admin_id] = raw_id
+            self.answer(query, "Введите число")
+            self.send(
+                admin_id,
+                f"Отправьте новый лимит для ссылки <code>{escape(raw_id)}</code> "
+                "(целое число, например <code>75</code>, или <code>0</code> — без лимита).\n"
+                "Для отмены — /cancel.",
+            )
+            return
         if action == SRC_DEL and admin_id in self.cfg.admin_ids:
             if self.store.delete_source(raw_id):
                 self.answer(query, "Ссылка удалена из списка")
@@ -1178,7 +1218,54 @@ class Service:
         uname = self.bot_username or "bot"
         return f"https://t.me/{uname}?start={slug}"
 
+    def _show_limit_picker(self, admin_id: int, slug: str) -> None:
+        saved = self.store.get_source(slug)
+        if saved is None:
+            self.send(admin_id, "Ссылка не найдена.")
+            return
+        cur = saved["max_uses"]
+        used = self.store.count_source_uses(slug)
+        cur_text = f"{cur} чел." if cur > 0 else "без лимита"
+        self.send(
+            admin_id,
+            f"<b>Лимит для «{escape(saved['title'])}»</b>\n"
+            f"Сейчас: {cur_text} (использовано: {used}).\n"
+            "Выберите новый лимит кнопкой или введите своё число:",
+            reply_markup={
+                "inline_keyboard": [
+                    [
+                        {"text": "50", "callback_data": f"{SRC_SETLIM}:{slug}:50"},
+                        {"text": "100", "callback_data": f"{SRC_SETLIM}:{slug}:100"},
+                        {"text": "150", "callback_data": f"{SRC_SETLIM}:{slug}:150"},
+                    ],
+                    [
+                        {"text": "300", "callback_data": f"{SRC_SETLIM}:{slug}:300"},
+                        {"text": "500", "callback_data": f"{SRC_SETLIM}:{slug}:500"},
+                        {"text": "∞ Без лимита", "callback_data": f"{SRC_SETLIM}:{slug}:0"},
+                    ],
+                    [{"text": "✏️ Ввести своё число", "callback_data": f"{SRC_LIM_CUSTOM}:{slug}"}],
+                    [{"text": "⬅️ Назад к ссылке", "callback_data": f"{SRC_INFO}:{slug}"}],
+                ]
+            },
+        )
+
+    def _apply_custom_limit(self, admin_id: int, slug: str, raw: str) -> None:
+        val = raw.strip()
+        if not val.isdigit() or int(val) > 1_000_000:
+            self._awaiting_source_limit[admin_id] = slug
+            self.send(
+                admin_id,
+                "Нужно целое число от 0 до 1 000 000 (0 — без лимита). "
+                "Попробуйте ещё раз или /cancel.",
+            )
+            return
+        if not self.store.set_source_limit(slug, int(val)):
+            self.send(admin_id, "Ссылка не найдена.")
+            return
+        self.cmd_sources(admin_id, [slug])
+
     def _prompt_new_source(self, admin_id: int) -> None:
+        self._awaiting_source_limit.pop(admin_id, None)
         self._awaiting_source.add(admin_id)
         lim = self.cfg.default_source_limit
         lim_note = (
@@ -1248,10 +1335,13 @@ class Service:
             reply_markup={
                 "inline_keyboard": [
                     [
+                        {"text": "⚙️ Изменить лимит", "callback_data": f"{SRC_LIM}:{slug}"},
+                        {"text": "🚫 Отозвать ссылку", "callback_data": f"{SRC_REVOKE}:{slug}"},
+                    ],
+                    [
                         {"text": "➕ Создать ещё", "callback_data": SRC_NEW},
                         {"text": "📋 Все ссылки", "callback_data": SRC_LIST},
                     ],
-                    [{"text": "🚫 Отозвать ссылку", "callback_data": f"{SRC_REVOKE}:{slug}"}],
                 ]
             },
         )
@@ -1301,6 +1391,9 @@ class Service:
                 lines.append("По этой ссылке пока никто не переходил.")
             buttons = []
             if saved is not None:
+                buttons.append(
+                    [{"text": "⚙️ Изменить лимит", "callback_data": f"{SRC_LIM}:{src}"}]
+                )
                 if saved["revoked_at"] is None:
                     buttons.append(
                         [{"text": "🚫 Отозвать ссылку", "callback_data": f"{SRC_REVOKE}:{src}"}]

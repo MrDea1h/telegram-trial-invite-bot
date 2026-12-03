@@ -1220,3 +1220,47 @@ def test_sponsor_link_limit_and_revoke():
     assert service.store.get_source("default_ref")["revoked_at"] is None
     service.handle(private("/start default_ref", BOB))
     assert service.store.get(BOB["id"])["status"] == "approved"
+
+    # Interactive limit picker: open picker, click preset 300, then set custom 75.
+    api.calls.clear()
+    service.handle(
+        {
+            "callback_query": {
+                "id": "cb_lim",
+                "from": {"id": ADMIN},
+                "data": "sl:default_ref",
+                "message": {"chat": {"id": ADMIN}, "message_id": 12},
+            }
+        }
+    )
+    picker = api.last("sendMessage")
+    assert "Выберите новый лимит" in picker["text"]
+    cb_vals = [b["callback_data"] for r in picker["reply_markup"]["inline_keyboard"] for b in r]
+    assert "slv:default_ref:300" in cb_vals
+    assert "slc:default_ref" in cb_vals
+
+    service.handle(
+        {
+            "callback_query": {
+                "id": "cb_300",
+                "from": {"id": ADMIN},
+                "data": "slv:default_ref:300",
+                "message": {"chat": {"id": ADMIN}, "message_id": 13},
+            }
+        }
+    )
+    assert service.store.get_source("default_ref")["max_uses"] == 300
+
+    service.handle(
+        {
+            "callback_query": {
+                "id": "cb_cust",
+                "from": {"id": ADMIN},
+                "data": "slc:default_ref",
+                "message": {"chat": {"id": ADMIN}, "message_id": 14},
+            }
+        }
+    )
+    service.handle(private("75", ADMIN))
+    assert service.store.get_source("default_ref")["max_uses"] == 75
+    assert "1 / 75" in api.sent(ADMIN)[-1]
