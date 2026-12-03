@@ -44,7 +44,9 @@ CREATE TABLE IF NOT EXISTS sources (
     slug       TEXT PRIMARY KEY,
     title      TEXT NOT NULL,
     created_by INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    max_uses   INTEGER NOT NULL DEFAULT 150,
+    revoked_at INTEGER
 );
 """
 
@@ -93,6 +95,11 @@ class Store:
             self.db.execute(
                 "UPDATE trials SET sub_checked_at = 0 WHERE status = 'active'"
             )
+        src_cols = {row["name"] for row in self.db.execute("PRAGMA table_info(sources)")}
+        if "max_uses" not in src_cols:
+            self.db.execute("ALTER TABLE sources ADD COLUMN max_uses INTEGER NOT NULL DEFAULT 150")
+        if "revoked_at" not in src_cols:
+            self.db.execute("ALTER TABLE sources ADD COLUMN revoked_at INTEGER")
 
     # --- settings -----------------------------------------------------------------------
 
@@ -314,11 +321,33 @@ class Store:
     def get_source(self, slug: str) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM sources WHERE slug = ?", (slug,)).fetchone()
 
-    def add_source(self, slug: str, title: str, created_by: int, now: int) -> bool:
+    def add_source(
+        self, slug: str, title: str, created_by: int, now: int, max_uses: int = 150
+    ) -> bool:
         cursor = self.db.execute(
-            "INSERT OR IGNORE INTO sources (slug, title, created_by, created_at) "
-            "VALUES (?, ?, ?, ?)",
-            (slug, title, created_by, now),
+            "INSERT OR IGNORE INTO sources (slug, title, created_by, created_at, max_uses) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (slug, title, created_by, now, max_uses),
+        )
+        return cursor.rowcount == 1
+
+    def count_source_uses(self, slug: str) -> int:
+        row = self.db.execute(
+            "SELECT COUNT(*) AS cnt FROM trials WHERE source = ?", (slug,)
+        ).fetchone()
+        return int(row["cnt"])
+
+    def revoke_source(self, slug: str, now: int) -> bool:
+        cursor = self.db.execute(
+            "UPDATE sources SET revoked_at = ? WHERE slug = ? AND revoked_at IS NULL",
+            (now, slug),
+        )
+        return cursor.rowcount == 1
+
+    def restore_source(self, slug: str) -> bool:
+        cursor = self.db.execute(
+            "UPDATE sources SET revoked_at = NULL WHERE slug = ? AND revoked_at IS NOT NULL",
+            (slug,),
         )
         return cursor.rowcount == 1
 

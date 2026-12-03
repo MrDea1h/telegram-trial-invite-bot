@@ -1124,7 +1124,7 @@ def test_admin_sponsor_link_creation_ui():
     service.handle(private("/sources", ADMIN))
     overview = api.last("sendMessage")
     assert "Канал Ивана — пост 3 дек" in overview["text"]
-    assert "старт: 1, вошли: 1, активны: 1" in overview["text"]
+    assert "старт: 1/150, вошли: 1, активны: 1" in overview["text"]
     assert "https://t.me/trial_bot?start=kanal_ivana_post_3_dek" in overview["text"]
     kb_data = [
         btn.get("callback_data")
@@ -1160,3 +1160,63 @@ def test_admin_sponsor_link_creation_ui():
     )
     assert service.store.get_source("kanal_ivana_post_3_dek") is None
     assert service.store.get(EVA["id"])["source"] == "kanal_ivana_post_3_dek"
+
+
+def test_sponsor_link_limit_and_revoke():
+    api, clock = FakeApi(), Clock()
+    cfg = Config(
+        token=f"{BOT_ID}:secret",
+        admin_ids=frozenset({ADMIN}),
+        db_path=":memory:",
+        auto_approve=True,
+    )
+    service = Service(api, Store(":memory:"), cfg, clock)
+    service.handle(group_msg("/bind", ADMIN))
+    api.calls.clear()
+
+    # Default limit is 150.
+    service.handle(private("/newsource default_ref | Спонсор 1", ADMIN))
+    assert service.store.get_source("default_ref")["max_uses"] == 150
+    assert "Лимит: 150 чел." in api.sent(ADMIN)[-1]
+
+    # Custom limit of 1: Eva passes, Bob is rejected with limit-reached message.
+    service.handle(private("/newsource limited_ref | Тест лимита | 1", ADMIN))
+    assert service.store.get_source("limited_ref")["max_uses"] == 1
+    service.handle(private("/start limited_ref", EVA))
+    assert service.store.get(EVA["id"])["status"] == "approved"
+
+    api.calls.clear()
+    service.handle(private("/start limited_ref", BOB))
+    assert service.store.get(BOB["id"]) is None
+    assert "Лимит переходов по этой ссылке исчерпан" in api.sent(BOB["id"])[-1]
+
+    # Revoking default_ref blocks Bob; restoring lets Bob in.
+    service.handle(
+        {
+            "callback_query": {
+                "id": "cb_rev",
+                "from": {"id": ADMIN},
+                "data": "src_revoke:default_ref",
+                "message": {"chat": {"id": ADMIN}, "message_id": 10},
+            }
+        }
+    )
+    assert service.store.get_source("default_ref")["revoked_at"] is not None
+    api.calls.clear()
+    service.handle(private("/start default_ref", BOB))
+    assert service.store.get(BOB["id"]) is None
+    assert "больше недействительна" in api.sent(BOB["id"])[-1]
+
+    service.handle(
+        {
+            "callback_query": {
+                "id": "cb_res",
+                "from": {"id": ADMIN},
+                "data": "src_restore:default_ref",
+                "message": {"chat": {"id": ADMIN}, "message_id": 11},
+            }
+        }
+    )
+    assert service.store.get_source("default_ref")["revoked_at"] is None
+    service.handle(private("/start default_ref", BOB))
+    assert service.store.get(BOB["id"])["status"] == "approved"

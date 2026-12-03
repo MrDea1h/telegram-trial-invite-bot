@@ -31,6 +31,8 @@ CHECK_SUB = "check_sub"  # callback data prefix for channel subscription re-chec
 SRC_NEW = "src_new"  # callback data: start creating a new sponsor link
 SRC_LIST = "src_list"  # callback data: show /sources list
 SRC_INFO = "src_info"  # callback data prefix: show users for a source
+SRC_REVOKE = "src_revoke"  # callback data prefix: revoke a sponsor link (blocks new joins)
+SRC_RESTORE = "src_restore"  # callback data prefix: re-enable a revoked sponsor link
 SRC_DEL = "src_del"  # callback data prefix: delete a saved source from catalog
 SOURCE_RE = re.compile(r"[A-Za-z0-9_-]{1,54}")
 _TRANSLIT = {
@@ -428,6 +430,20 @@ class Service:
         note = LINK_NOTES[self.send_link(row)]
         self.tell_admins(f"Заявка одобрена автоматически: {person(row)}{source_tag(row)}{note}")
 
+    def _check_source_allowed(self, source: str | None) -> str | None:
+        """Return a rejection message if the sponsor link is revoked or exhausted, else None."""
+        if not source:
+            return None
+        saved = self.store.get_source(source)
+        if saved is None:
+            return None
+        if saved["revoked_at"] is not None:
+            return "Эта пригласительная ссылка больше недействительна."
+        max_uses = saved["max_uses"]
+        if max_uses > 0 and self.store.count_source_uses(source) >= max_uses:
+            return "Лимит переходов по этой ссылке исчерпан."
+        return None
+
     def on_start(self, sender: dict, source: str | None = None) -> None:
         user_id = sender["id"]
         row = self.store.get(user_id)
@@ -454,6 +470,9 @@ class Service:
         elif self.chat_id is None:
             self.send(user_id, "Бот ещё настраивается. Попробуйте позже.")
         else:
+            if rejection := self._check_source_allowed(source):
+                self.send(user_id, rejection)
+                return
             sub = self.check_subscribed(user_id)
             if sub is False:
                 self.send_sub_prompt(user_id, source)
@@ -777,6 +796,20 @@ class Service:
         if action == SRC_INFO and admin_id in self.cfg.admin_ids:
             self.answer(query, "Загружаю")
             self.cmd_sources(admin_id, [raw_id])
+            return
+        if action == SRC_REVOKE and admin_id in self.cfg.admin_ids:
+            if self.store.revoke_source(raw_id, self.now()):
+                self.answer(query, "Ссылка отозвана")
+                self.cmd_sources(admin_id, [raw_id])
+            else:
+                self.answer(query, "Ссылка уже отозвана")
+            return
+        if action == SRC_RESTORE and admin_id in self.cfg.admin_ids:
+            if self.store.restore_source(raw_id):
+                self.answer(query, "Ссылка восстановлена")
+                self.cmd_sources(admin_id, [raw_id])
+            else:
+                self.answer(query, "Ссылка уже активна")
             return
         if action == SRC_DEL and admin_id in self.cfg.admin_ids:
             if self.store.delete_source(raw_id):
@@ -1147,12 +1180,19 @@ class Service:
 
     def _prompt_new_source(self, admin_id: int) -> None:
         self._awaiting_source.add(admin_id)
+        lim = self.cfg.default_source_limit
+        lim_note = (
+            f"по умолчанию лимит — <b>{lim}</b> человек"
+            if lim > 0
+            else "по умолчанию без лимита"
+        )
         self.send(
             admin_id,
             "Отправьте название спонсора или площадки (например: "
             "<code>Канал Ивана — пост 5 дек</code>).\n"
-            "Если нужна своя латинская метка, напишите через «|»: "
-            "<code>ivan_dec | Канал Ивана</code>.\n\n"
+            f"Лимит: {lim_note}. Чтобы задать другой лимит, допишите через «|»: "
+            "<code>Канал Ивана | 50</code> (или <code>0</code> — без лимита).\n"
+            "Своя латинская метка: <code>ivan_dec | Канал Ивана | 150</code>.\n\n"
             "Для отмены отправьте /cancel.",
         )
 
@@ -1161,8 +1201,14 @@ class Service:
         if not text:
             self._prompt_new_source(admin_id)
             return
-        if "|" in text:
-            raw_slug, title = (part.strip() for part in text.split("|", 1))
+        max_uses = self.cfg.default_source_limit
+        parts = [p.strip() for p in text.split("|")]
+        # Trailing numeric field overrides max_uses (e.g. "Title | 50" or "slug | Title | 50").
+        if len(parts) >= 2 and parts[-1].isdigit():
+            max_uses = int(parts.pop())
+
+        if len(parts) >= 2:
+            raw_slug, title = parts[0], parts[1]
             slug = clean_source(raw_slug)
             if not slug:
                 self.send(
@@ -1171,16 +1217,19 @@ class Service:
                     "(до 54 символов). Попробуйте ещё раз.",
                 )
                 return
-            title = title or slug
+            title = (title or slug)[:80]
         else:
-            title = text[:80]
+            title = parts[0][:80]
+            if not title:
+                self._prompt_new_source(admin_id)
+                return
             base = slugify_source(title)
             slug = base
             suffix = 2
             while self.store.get_source(slug) is not None:
                 slug = f"{base[:36]}_{suffix}"
                 suffix += 1
-        if not self.store.add_source(slug, title, admin_id, self.now()):
+        if not self.store.add_source(slug, title, admin_id, self.now(), max_uses=max_uses):
             self.send(
                 admin_id,
                 f"Ссылка с меткой <code>{escape(slug)}</code> уже существует.\n"
@@ -1188,18 +1237,21 @@ class Service:
             )
             return
         link = self._bot_link(slug)
+        lim_text = f"{max_uses} чел." if max_uses > 0 else "без лимита"
         self.send(
             admin_id,
             f"<b>Спонсорская ссылка создана</b>\n"
             f"Название: {escape(title)}\n"
-            f"Метка: <code>{escape(slug)}</code>\n\n"
+            f"Метка: <code>{escape(slug)}</code>\n"
+            f"Лимит: {lim_text}\n\n"
             f"Ссылка (нажмите, чтобы скопировать):\n<code>{escape(link)}</code>",
             reply_markup={
                 "inline_keyboard": [
                     [
                         {"text": "➕ Создать ещё", "callback_data": SRC_NEW},
                         {"text": "📋 Все ссылки", "callback_data": SRC_LIST},
-                    ]
+                    ],
+                    [{"text": "🚫 Отозвать ссылку", "callback_data": f"{SRC_REVOKE}:{slug}"}],
                 ]
             },
         )
@@ -1220,8 +1272,17 @@ class Service:
             if src is None:
                 header = "<b>Переходы без метки</b>"
             elif saved is not None:
+                max_uses = saved["max_uses"]
+                lim = f"{len(rows)} / {max_uses}" if max_uses > 0 else f"{len(rows)} (без лимита)"
+                if saved["revoked_at"] is not None:
+                    state_line = f"Статус: 🚫 <b>отозвана</b> ({when(saved['revoked_at'])})"
+                elif max_uses > 0 and len(rows) >= max_uses:
+                    state_line = f"Статус: 🔒 <b>лимит исчерпан</b> ({lim})"
+                else:
+                    state_line = f"Статус: активна (использовано {lim})"
                 header = (
                     f"<b>{escape(saved['title'])}</b> (<code>{escape(src)}</code>)\n"
+                    f"{state_line}\n"
                     f"Ссылка: <code>{escape(self._bot_link(src))}</code>"
                 )
             else:
@@ -1238,11 +1299,25 @@ class Service:
                 lines.append(f"• {person(row)} — {row['status']} ({timing})")
             if not lines:
                 lines.append("По этой ссылке пока никто не переходил.")
-            buttons = [[{"text": "📋 Все ссылки", "callback_data": SRC_LIST}]]
+            buttons = []
             if saved is not None:
+                if saved["revoked_at"] is None:
+                    buttons.append(
+                        [{"text": "🚫 Отозвать ссылку", "callback_data": f"{SRC_REVOKE}:{src}"}]
+                    )
+                else:
+                    buttons.append(
+                        [
+                            {
+                                "text": "♻️ Восстановить ссылку",
+                                "callback_data": f"{SRC_RESTORE}:{src}",
+                            }
+                        ]
+                    )
                 buttons.append(
-                    [{"text": "🗑 Удалить ссылку из списка", "callback_data": f"{SRC_DEL}:{src}"}]
+                    [{"text": "🗑 Удалить из списка", "callback_data": f"{SRC_DEL}:{src}"}]
                 )
+            buttons.append([{"text": "📋 Все ссылки", "callback_data": SRC_LIST}])
             self.send_long(
                 admin_id,
                 f"{header}\n<b>Всего: {len(rows)}</b>",
@@ -1266,17 +1341,25 @@ class Service:
             active = st["active"] if st else 0
             unsub = st["unsubscribed"] if st else 0
             unsub_part = f", отписались: {unsub}" if unsub else ""
+            max_uses = s["max_uses"]
+            lim_part = f"/{max_uses}" if max_uses > 0 else ""
+            badge = ""
+            if s["revoked_at"] is not None:
+                badge = "🚫 "
+            elif max_uses > 0 and total >= max_uses:
+                badge = "🔒 "
             lines.append(
-                f"• <b>{escape(s['title'])}</b> — старт: {total}, вошли: {joined}, "
+                f"• {badge}<b>{escape(s['title'])}</b> — "
+                f"старт: {total}{lim_part}, вошли: {joined}, "
                 f"активны: {active}{unsub_part}\n"
                 f"  <code>{escape(self._bot_link(slug))}</code>"
             )
             if len(keyboard) <= 10:
-                short_title = s["title"][:24]
+                short_title = s["title"][:22]
                 keyboard.append(
                     [
                         {
-                            "text": f"📊 {short_title} (вошли: {joined})",
+                            "text": f"{badge or '📊 '}{short_title} ({total}{lim_part})",
                             "callback_data": f"{SRC_INFO}:{slug}",
                         }
                     ]
