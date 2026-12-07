@@ -18,6 +18,8 @@ class Config:
     wheel_brand: str = ""  # a short word on the plaque under the wheel
     extra_chat_id: int | None = None  # optional 2nd chat (no kick; tagged after trial_sec)
     extra_chat_tag: str = ""  # optional member tag (max 16 chars, no emojis) set after trial_sec
+    chat_label: str = "Основной чат"  # label for the primary chat in invite messages
+    extra_chat_label: str = "Второй чат"  # label for the 2nd chat in invite messages
     expired_text: str = ""  # optional custom farewell message sent when trial expires
     followup_delay_sec: int = 1 * HOUR  # delay after expiration before sending wheel follow-up
     auto_approve: bool = False  # if True, /start approves automatically without admin buttons
@@ -55,6 +57,8 @@ def from_env() -> Config:
         wheel_brand=os.environ.get("WHEEL_BRAND", "").strip(),
         extra_chat_id=int(raw_extra_id) if raw_extra_id else None,
         extra_chat_tag=os.environ.get("EXTRA_CHAT_TAG", "").strip()[:16],
+        chat_label=os.environ.get("CHAT_LABEL", "").strip() or "Основной чат",
+        extra_chat_label=os.environ.get("EXTRA_CHAT_LABEL", "").strip() or "Второй чат",
         expired_text=os.environ.get("EXPIRED_TEXT", "").replace("\\n", "\n").strip(),
         followup_delay_sec=int(float(os.environ.get("FOLLOWUP_DELAY_MINUTES", "60")) * 60),
         auto_approve=(

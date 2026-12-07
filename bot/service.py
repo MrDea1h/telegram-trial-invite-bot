@@ -629,10 +629,12 @@ class Service:
                 if remind
                 else "Заявка одобрена. Персональные ссылки (только для вас, действуют сутки):"
             )
+            main_label = escape(self.cfg.chat_label)
+            extra_label = escape(self.cfg.extra_chat_label)
             text = (
                 f"{intro}\n\n"
-                f"Основной чат (доступ на {days_text} с момента входа):\n{link}\n\n"
-                f"Второй чат (доступ бессрочный):\n{extra_link}\n\n"
+                f"{main_label} (доступ на {days_text} с момента входа):\n{link}\n\n"
+                f"{extra_label} (доступ бессрочный):\n{extra_link}\n\n"
                 "Нажмите ссылки и подайте запросы на вступление — я подтвержу их сразу."
             )
         else:
